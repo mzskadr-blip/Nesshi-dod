@@ -378,6 +378,18 @@ let aiSetupInFlight = false;
 let localChatComposing = false;
 let lastRenderedChatCount = 0;
 const aiProcessedChatKeys = new Set();
+// 同じホストが複数タブ/ウィンドウで開かれてもAI処理が二重実行されないよう、
+// タブごとに一意なIDを持ち、Firebase transaction で原子的にクレームしてから実行する
+const aiClientInstanceId = myPlayerId + ':' + Math.random().toString(36).substring(2, 10);
+
+// ref の現在値が claimable(current) を満たす場合だけ claimValue に書き換える。
+// クレームに成功したクライアントだけ true を受け取る（競合時は1つだけ成功する）
+function claimAiTask(ref, claimValue, claimable) {
+  return ref
+    .transaction((current) => (claimable(current) ? claimValue : undefined))
+    .then((result) => !!(result && result.committed))
+    .catch(() => false);
+}
 
 function isAiMode() { return !!(roomData && roomData.aiWitness); }
 function isHostNow() { return !!(roomData && roomData.hostId === myPlayerId); }
@@ -1600,6 +1612,8 @@ function submitSetup() {
 }
 
 function submitSetupWithWord(word) {
+  // 二重実行でお題が上書きされないよう、既にセットアップ済みなら何もしない
+  if (!roomData.state || roomData.state.phase !== 'SETUP' || roomData.state.secretWord) return;
 
   const pids = Object.keys(roomData.players || {});
   const nonWitnesses = pids.filter(id => id !== roomData.state.witnessId);
@@ -1960,14 +1974,35 @@ function maybeRunAiTasks() {
 function aiAutoSetup() {
   if (aiSetupInFlight) return;
   aiSetupInFlight = true;
-  const word = TOPIC_LIST[Math.floor(Math.random() * TOPIC_LIST.length)];
-  postChatMessage('AI目撃者だよ🦕 正体を決めたから、質問カードとチャットでどんどん質問してね！', { ai: true })
+  const roundNo = Number(roomData.state?.roundNo) || 1;
+  const roomIdAtStart = currentRoomId;
+  // お題セットアップの実行権を transaction でクレームする。
+  // クレームしたタブが途中で閉じても進められるよう、20秒以上古いクレームは奪える
+  claimAiTask(
+    roomRef.child('state/aiSetupClaim'),
+    { round: roundNo, by: aiClientInstanceId, at: Date.now() },
+    (cur) => !cur || cur.round !== roundNo || Date.now() - (Number(cur.at) || 0) > 20000,
+  )
+    .then((claimed) => {
+      if (!claimed || currentRoomId !== roomIdAtStart) return null;
+      if (!isAiMode() || !isHostNow() || roomData.state?.phase !== 'SETUP' || roomData.state.secretWord) return null;
+      const word = TOPIC_LIST[Math.floor(Math.random() * TOPIC_LIST.length)];
+      // 挨拶も同ラウンドで1回だけになるよう別途クレームしてから投稿する
+      return claimAiTask(roomRef.child('state/aiGreetedRound'), roundNo, (cur) => cur !== roundNo)
+        .then((greetClaimed) => {
+          if (greetClaimed && currentRoomId === roomIdAtStart) {
+            return postChatMessage('AI目撃者だよ🦕 正体を決めたから、質問カードとチャットでどんどん質問してね！', { ai: true }).catch(() => {});
+          }
+        })
+        .then(() => {
+          if (currentRoomId === roomIdAtStart && isAiMode() && isHostNow() && roomData.state?.phase === 'SETUP' && !roomData.state.secretWord) {
+            submitSetupWithWord(word);
+          }
+        });
+    })
     .catch(() => {})
     .then(() => {
       aiSetupInFlight = false;
-      if (isAiMode() && isHostNow() && roomData.state?.phase === 'SETUP' && !roomData.state.secretWord) {
-        submitSetupWithWord(word);
-      }
     });
 }
 
@@ -1992,7 +2027,8 @@ function aiAnswerPendingChat() {
       m.pid === askerId &&
       !m.ai &&
       !m.sys &&
-      !m.aiAnswered &&
+      // 未回答、またはクレームしたタブが消えたと思われる古いクレームだけ対象にする
+      (!m.aiAnswered || (typeof m.aiAnswered === 'object' && Date.now() - (Number(m.aiAnswered.at) || 0) > 60000)) &&
       (m.ts || 0) >= oralStartedAt &&
       !aiProcessedChatKeys.has(m.key),
   );
@@ -2020,24 +2056,36 @@ function aiAnswerPendingChat() {
     'あなたの回答:',
   ].join('\n');
 
-  roomRef
-    .child('chat/' + pending.key)
-    .update({ aiAnswered: true })
-    .catch(() => {});
+  // 回答権を transaction でクレームできたタブだけがAIを呼ぶ（複数タブでも返答は1回だけ）
+  const claimPromise = claimAiTask(
+    roomRef.child('chat/' + pending.key + '/aiAnswered'),
+    { by: aiClientInstanceId, at: Date.now() },
+    (cur) => !cur || (typeof cur === 'object' && Date.now() - (Number(cur.at) || 0) > 60000),
+  );
 
-  const ai = window.__nessieAI;
-  const generatePromise =
-    ai && ai.generate ? ai.generate(prompt) : Promise.reject(new Error('AIモジュールが読み込めていません'));
+  const generatePromise = claimPromise.then((claimed) => {
+    if (!claimed) return null; // 他のタブが回答中なので何もしない
+    const ai = window.__nessieAI;
+    if (!ai || !ai.generate) throw new Error('AIモジュールが読み込めていません');
+    return ai.generate(prompt);
+  });
 
   generatePromise
     .then((text) => {
+      if (text === null) return; // クレームできなかった場合は投稿しない
       const reply = String(text || '').trim();
       if (!reply) throw new Error('AIの回答が空でした');
-      if (currentRoomId === roomIdAtStart) return postChatMessage(reply, { ai: true });
+      if (currentRoomId === roomIdAtStart) {
+        return postChatMessage(reply, { ai: true }).then(() =>
+          roomRef.child('chat/' + pending.key).update({ aiAnswered: true }).catch(() => {}),
+        );
+      }
     })
     .catch((err) => {
       console.error('AI answer failed:', err);
       if (currentRoomId === roomIdAtStart) {
+        // 失敗時は回答済みにして自動再試行のループを防ぎ、システムメッセージで知らせる（従来挙動）
+        roomRef.child('chat/' + pending.key).update({ aiAnswered: true }).catch(() => {});
         return postSystemMessage(
           '⚠️ AI目撃者が答えられませんでした（上限またはエラー）。もう一度質問するか、質問を完了して次へ進んでください。',
         );
@@ -2060,10 +2108,12 @@ function aiJudgeInferences() {
 
   aiJudgeInFlight = true;
   const roomIdAtStart = currentRoomId;
-  roomRef
-    .child('state')
-    .update({ aiJudgeStartedKey: judgeKey })
-    .catch(() => {});
+  // 判定の実行権を transaction でクレームできたタブだけがAIを呼ぶ（判定コメントの二重投稿防止）
+  const claimPromise = claimAiTask(
+    roomRef.child('state/aiJudgeStartedKey'),
+    judgeKey,
+    (cur) => cur !== judgeKey,
+  );
 
   const inferenceList = entries
     .map(([pid, inf]) => `- pid: ${pid} / ${roomData.players[pid]?.name || '記者'}: 「${inf.text}」`)
@@ -2085,14 +2135,16 @@ function aiJudgeInferences() {
     '{"results":[{"pid":"...","correct":true}],"closestPid":"...","boatDelta":1,"comment":"..."}',
   ].join('\n');
 
-  const ai = window.__nessieAI;
-  const generatePromise =
-    ai && ai.generate
-      ? ai.generate(prompt, { json: true })
-      : Promise.reject(new Error('AIモジュールが読み込めていません'));
+  const generatePromise = claimPromise.then((claimed) => {
+    if (!claimed) return null; // 他のタブが判定中なので何もしない
+    const ai = window.__nessieAI;
+    if (!ai || !ai.generate) throw new Error('AIモジュールが読み込めていません');
+    return ai.generate(prompt, { json: true });
+  });
 
   generatePromise
     .then((text) => {
+      if (text === null) return; // クレームできなかった場合は投稿・反映しない
       if (currentRoomId !== roomIdAtStart) return;
       const parsed = parseAiJson(text);
       applyAiJudgement(parsed, entries);
