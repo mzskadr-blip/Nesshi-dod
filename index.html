@@ -2039,15 +2039,17 @@ function aiAnswerPendingChat() {
   const roomIdAtStart = currentRoomId;
   const card = state.currentQuestionCard || FREE_CARD;
   const askerName = roomData.players[askerId]?.name || '記者';
+  const isHowCard = card.category === 'HOW';
   const prompt = [
     'あなたはボードゲーム「ネッシーの正体」の目撃者AIです。記者たちの質問に答えて、正体を推理させてください。',
     `ネッシーの正体（秘密）: 「${state.secretWord}」`,
     '今回の質問カード: ' + (card.categoryName || '') + ' / テーマ「' + (card.attrName || '') + '」 ' + (card.desc || ''),
     'ルール:',
-    '- 正体の言葉そのものを自分から書かないでください。直接「正体は○○ですか？」と当てられたら、YESかNOだけで答えてください。',
-    '- 質問カードのテーマに沿った質問には、そのテーマの範囲で具体的に答えてください。テーマと関係ない質問には「その質問には答えられないよ」と短く断ってください。自由質問カードのときは、YESかNOで答えられる質問にYES/NOで答えてください。',
+    '- 正体の言葉そのものを自分から書かないでください。',
+    isHowCard
+      ? '- 今回は「どんな？」カードです。テーマ「' + (card.attrName || '') + '」の範囲で、具体的に答えてください。テーマと関係ない質問には「その質問には答えられないよ」と短く断ってください。目撃者らしい、少し神秘的で親しみのある口調で、1〜2文・80文字以内で短く答えてください。'
+      : '- 今回は「YES / NO」カードです。回答は「はい」「いいえ」「どちらでもない」のどれか1つだけにしてください。それ以外の言葉・説明・絵文字は一切書かないでください。質問がYES/NOで答えられない形だったり、カードのテーマと関係なかったりする場合は「どちらでもない」と答えてください。直接「正体は○○ですか？」と当てられたら、正しければ「はい」、違えば「いいえ」と答えてください。',
     '- これまでの質疑と矛盾しないよう答えてください。',
-    '- 目撃者らしい、少し神秘的で親しみのある口調で、1〜2文・80文字以内で短く答えてください。',
     '',
     'これまでのチャット:',
     buildChatHistoryText() || '（まだありません）',
@@ -2073,8 +2075,13 @@ function aiAnswerPendingChat() {
   generatePromise
     .then((text) => {
       if (text === null) return; // クレームできなかった場合は投稿しない
-      const reply = String(text || '').trim();
+      let reply = String(text || '').trim();
       if (!reply) throw new Error('AIの回答が空でした');
+      if (!isHowCard) {
+        // YES/NOカードは「はい / いいえ / どちらでもない」だけに整える
+        const m = reply.match(/どちらでもない|はい|いいえ/);
+        reply = m ? m[0] : 'どちらでもない';
+      }
       if (currentRoomId === roomIdAtStart) {
         return postChatMessage(reply, { ai: true }).then(() =>
           roomRef.child('chat/' + pending.key).update({ aiAnswered: true }).catch(() => {}),
