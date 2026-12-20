@@ -2135,7 +2135,7 @@ function aiJudgeInferences() {
     '判定ルール:',
     '- correct: 推理が正体と実質同じものを指していれば true（表記ゆれ・別名・ほぼ同じものは true）。違うものは false。',
     '- closestPid: 正解者がいなくても、正体に一番近い推理のpidを1つ選んでください。',
-    '- boatDelta: 推理の近さに応じて -2〜+2 の整数。かなり近い推理があれば+2、少し関係あれば+1、的外れは0〜-1、まったく関係なければ-2。',
+    '- boatDelta: 推理の近さに応じて -1〜+3 の整数。かなり近い推理があれば+3、少しでも関係あれば+2、的外れは0、まったく関係なければ-1。判定は甘めにしてください。',
     '- comment: 目撃者らしい口調で、判定の感想を1〜2文・80文字以内。正体の言葉そのものは書かないでください。',
     '',
     '次のJSONだけを出力してください（説明文やコードブロックは不要）:',
@@ -2192,7 +2192,7 @@ function applyAiJudgement(parsed, entries) {
     if (r && r.pid) resultMap[r.pid] = !!r.correct;
   });
   const closestPid = inferences[parsed.closestPid] ? parsed.closestPid : entries[0][0];
-  const boatDelta = Math.max(-2, Math.min(2, Math.round(Number(parsed.boatDelta) || 0)));
+  const boatDelta = Math.max(-1, Math.min(3, Math.round(Number(parsed.boatDelta) || 0)));
   const comment = String(parsed.comment || '').trim();
 
   const judgedInferences = {};
